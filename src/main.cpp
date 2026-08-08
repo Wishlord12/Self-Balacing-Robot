@@ -33,7 +33,6 @@
 #include <PID_v1.h> // Librería para control PID
 #include <Preferences.h> // Librería para almacenamiento en memoria flash del ESP32
 #include "RobotStepper.h" // Librería personalizada para control de motores paso a paso
-#include <Fuzzy.h> // Librería para control difuso (Fuzzy Logic) - Opcional
 
 // Definición de pines y parámetros del sistema
 #define I2C_SDA_PIN 1
@@ -90,15 +89,15 @@ volatile bool senalDetectada = false;
 volatile unsigned long ultimoPulsoTiempo = 0;
 const unsigned long tiempoEspera = 100; // Tolerancia de pérdida de señal
 
-const float SETPOINT_BASE = 29.4; 
+const float SETPOINT_BASE = 28.5; 
 float offsetMovimiento = 0.0;     // Modificador directo del ángulo
-const float MAX_OFFSET = 1;     // Grados de inclinación para avanzar
+const float MAX_OFFSET = 2.5;     // Grados de inclinación para avanzar
 
 // Variables para el movimiento por pulsos ("Caminar y Frenar")
 unsigned long tiempoFaseMovimiento = 0;
 bool enFaseDeAvance = true;
 const unsigned long TIEMPO_AVANCE = 1000; // ms que se inclina
-const unsigned long TIEMPO_FRENO = 0;  // ms que se endereza para recuperar
+const unsigned long TIEMPO_FRENO = 400;  // ms que se endereza para recuperar
 
 // Configuracion del control remoto
 #define REMOTEXY_MODE__ESP32CORE_BLE
@@ -218,7 +217,7 @@ void setup() {
     RemoteXY_Init();
 
     // Configuración física fija a 1/4 de paso
-    digitalWrite(MS1_PIN, HIGH); 
+    digitalWrite(MS1_PIN, LOW); 
     digitalWrite(MS2_PIN, LOW); 
     digitalWrite(MS3_PIN, HIGH); 
 
@@ -253,7 +252,7 @@ void setup() {
         Serial.println("¡ERROR! MPU6050 no encontrado.");
         while (1); 
     }
- 
+
     Serial.println("Calibrando sensor... ¡NO MOVER!");
     delay(5000);
     mpu.calcOffsets(true, true); 
@@ -293,60 +292,65 @@ void loop() {
         // =========================================================
         // ---> 2. LÓGICA DE MOVIMIENTO INFRARROJO / REMOTEXY <---
         // =========================================================
-        bool senalActiva = false;
-        float direccion = 0.0;
+          float objetivoOffset = 0.0; 
 
-        // Evaluamos si hay alguna orden de movimiento
-        if (RemoteXY.up == 1) {
-            senalActiva = true;
-            direccion = MAX_OFFSET; // Avanzar (0.35)
-        } 
-        else if (RemoteXY.down == 1) {
-            senalActiva = true;
-            direccion = -MAX_OFFSET ; // Retroceder (-0.35)
-        } 
-        else if (senalDetectada) {
-            senalActiva = true;
-            direccion = MAX_OFFSET; // El sensor IR también hace avanzar
-            
-            // Si se pierde la señal IR por más del tiempo de espera
-            if (millis() - ultimoPulsoTiempo > tiempoEspera) {
-                senalDetectada = false; 
-                senalActiva = false;
+        // Variables estáticas para que guarden su valor en cada vuelta del loop
+        static unsigned long timerPulso = millis();
+        static bool enFaseEmpuje = true;
+        
+        // --- PARÁMETROS DE SINTONIZACIÓN DEL PASO ---
+        const unsigned long TIEMPO_EMPUJE = TIEMPO_AVANCE;       // ms que se inclina para acelerar
+        const unsigned long TIEMPO_RECUPERACION = TIEMPO_FRENO; // ms que se endereza para que las ruedas lo atrapen
+
+        // ¿Hay alguna orden de moverse activa?
+        bool ordenDeMovimiento = (RemoteXY.up == 1) || (RemoteXY.down == 1) || senalDetectada;
+
+        if (ordenDeMovimiento) {
+            if (enFaseEmpuje) {
+                // FASE 1: Se inclina en la dirección deseada
+                if (RemoteXY.up == 1 || senalDetectada) objetivoOffset = MAX_OFFSET+0.4;
+                if (RemoteXY.down == 1) objetivoOffset = -MAX_OFFSET-0.8;
+
+                // Si ya pasó el tiempo de empuje, cambiamos a recuperación
+                if (millis() - timerPulso >= TIEMPO_EMPUJE) {
+                    enFaseEmpuje = false;
+                    timerPulso = millis();
+                }
+            } else {
+                // FASE 2: Recuperación (El robot busca el centro 0.0 para frenar la caída)
+                objetivoOffset = 0.0; 
+                
+                // Si ya pasó el tiempo de recuperación, damos otro "paso"
+                if (millis() - timerPulso >= TIEMPO_RECUPERACION) {
+                    enFaseEmpuje = true;
+                    timerPulso = millis();
+                }
             }
+        } else {
+            // Botón suelto: Reposo total inmediato
+            objetivoOffset = 0.0;
+            enFaseEmpuje = true; // Reiniciamos para que el próximo toque empiece empujando
+            timerPulso = millis();
+        }
+
+        // Manejo del IR (si se pierde la señal la apagamos)
+        if (senalDetectada && (millis() - ultimoPulsoTiempo > tiempoEspera)) {
+            senalDetectada = false;
         }
 
         // =========================================================
-        // ---> APLICACIÓN DE LOS PULSOS PARA NO CAERSE <---
+        // ---> APLICACIÓN DE RAMPA SUAVE (Aceleración y Frenado fluidos) <---
         // =========================================================
-        if (senalActiva) {
-            // ¡Variable faltante declarada aquí!
-            unsigned long tiempoTranscurrido = millis() - tiempoFaseMovimiento;
+        // Mantenemos la rampa para que los cambios de Fase 1 a Fase 2 no sean golpes bruscos
+        float velocidadRampa = 0.015; 
 
-            if (enFaseDeAvance) {
-                // FASE 1: Se inclina en la dirección solicitada (Adelante o Atrás)
-                offsetMovimiento = direccion; 
-                
-                if (tiempoTranscurrido >= TIEMPO_AVANCE) {
-                    enFaseDeAvance = false;
-                    tiempoFaseMovimiento = millis(); // Cambia a frenar
-                }
-            } 
-            else {
-                // FASE 2: Vuelve al centro directo para recuperar equilibrio
-                offsetMovimiento = 0.0; 
-                
-                if (tiempoTranscurrido >= TIEMPO_FRENO) {
-                    enFaseDeAvance = true;
-                    tiempoFaseMovimiento = millis(); // Cambia a avanzar
-                }
-            }
+        if (offsetMovimiento < objetivoOffset) {
+            offsetMovimiento += velocidadRampa;
+            if (offsetMovimiento > objetivoOffset) offsetMovimiento = objetivoOffset;
         } 
-        else {
-            // No hay señal de la app ni del sensor: Reposo total inmediato
-            offsetMovimiento = 0.0;
-            enFaseDeAvance = true; // Prepara para que el próximo pulso empiece avanzando
-            tiempoFaseMovimiento = millis();
+        else if (offsetMovimiento > objetivoOffset) {
+            offsetMovimiento -= velocidadRampa;
+            if (offsetMovimiento < objetivoOffset) offsetMovimiento = objetivoOffset;
         }
 
         // =========================================================
@@ -356,6 +360,9 @@ void loop() {
         float errorAbsoluto = abs(smoothedAngleX - Setpoint);
         snprintf(RemoteXY.Estado_Envio, sizeof(RemoteXY.Estado_Envio), "Setpoint: %.2f", Setpoint);
 
+        // =========================================================
+        // ---> MÁQUINA DE ESTADOS DE SEGURIDAD Y PID <---
+        // =========================================================
         // ESTRUCTURA DE CONTROL CORREGIDA: If -> Else If -> Else
         if (!motoresHabilitados) {
             // 0. ESTADO DE PAUSA MANUAL (Ignora el péndulo)
@@ -391,8 +398,40 @@ void loop() {
             OutputFinal = OutputLibreria - kd_gyro * smoothedGyroX; // el signo se ajusta probando;
             OutputFinal = constrain(OutputFinal, -MAX_SPEED, MAX_SPEED);
             
-            motorIzq.setSpeedHz(-OutputFinal);
-            motorDer.setSpeedHz(OutputFinal);
+            // =========================================================
+            // ---> LÓGICA DE GIRO (DERECHA / IZQUIERDA) <---
+            // =========================================================
+            float objetivoGiro = 0.0;
+            const float MAX_GIRO_HZ = 1500.0; // Velocidad de giro en pasos por segundo (Ajustable)
+            
+            // Evaluamos los botones de dirección
+            if (RemoteXY.Left == 1) {
+                objetivoGiro = MAX_GIRO_HZ;  // Un valor positivo frena la rueda izquierda y acelera la derecha
+            } 
+            else if (RemoteXY.Right == 1) {
+                objetivoGiro = -MAX_GIRO_HZ; // Un valor negativo frena la rueda derecha y acelera la izquierda
+            }
+
+            // Rampa suave para el giro (Vital para no desequilibrar el robot)
+            static float giroActual = 0.0;
+            float velocidadRampaGiro = 35.0; // Cuántos Hz aumenta por cada ciclo de 5ms (Ajustable)
+
+            if (giroActual < objetivoGiro) {
+                giroActual += velocidadRampaGiro;
+                if (giroActual > objetivoGiro) giroActual = objetivoGiro;
+            } 
+            else if (giroActual > objetivoGiro) {
+                giroActual -= velocidadRampaGiro;
+                if (giroActual < objetivoGiro) giroActual = objetivoGiro;
+            }
+
+            // =========================================================
+            // ---> MEZCLA FINAL: EQUILIBRIO + GIRO <---
+            // =========================================================
+            // Se le suma 'giroActual' de forma algebraica a ambos motores.
+            // Al estar montados al revés físicamente, esto genera rotación.
+            motorIzq.setSpeedHz(-OutputFinal + giroActual);
+            motorDer.setSpeedHz(OutputFinal + giroActual);
         }
     }
     // ======================================================================
