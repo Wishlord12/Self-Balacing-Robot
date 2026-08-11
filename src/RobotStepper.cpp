@@ -20,39 +20,34 @@ void RobotStepper::begin() {
 void RobotStepper::setSpeedHz(float speedHz) {
     _currentSpeedHz = speedHz;
     
-    // 1. Determinar la dirección según el signo
+    // 1. Determinar el sentido de giro
     if (speedHz > 0) {
         digitalWrite(_dirPin, _inverted ? LOW : HIGH);
     } else if (speedHz < 0) {
         digitalWrite(_dirPin, _inverted ? HIGH : LOW);
     }
     
-    // 2. Calcular el semi-periodo de la onda cuadrada
+    // 2. Calcular el semi-periodo del pulso
     float absSpeed = abs(speedHz);
     
     if (absSpeed < 1.0) {
-        // Si la velocidad es casi cero, apagamos el temporizador virtual
-        _halfPeriod = 0; 
+        _halfPeriod = 0; // Velocidad nula o despreciable
     } else {
-        // Periodo T = 1 / Frecuencia (en segundos)
-        // En microsegundos: T_us = 1,000,000 / Frecuencia
-        // Como es una onda simétrica, el pin cambia cada T/2
+        // T_us = 1,000,000 / Frecuencia -> Semi-periodo = T / 2 = 500,000 / Frecuencia
         _halfPeriod = (unsigned long)(500000.0 / absSpeed);
     }
 }
 
-void RobotStepper::update() {
-    // Si la velocidad es 0, no hacemos nada
+// IRAM_ATTR opcional: permite ejecución directa en memoria RAM interna
+void IRAM_ATTR RobotStepper::update() {
     if (_halfPeriod == 0) return;
     
-    // Obtener el tiempo actual en microsegundos (alta precisión)
     unsigned long currentTime = micros();
     
-    // Verificar si ya transcurrió el semi-periodo requerido
     if (currentTime - _lastToggleTime >= _halfPeriod) {
         _lastToggleTime = currentTime;
-        _stepState = !_stepState; // Invertir el estado lógico
-        digitalWrite(_stepPin, _stepState); // Inyectar al pin físico
+        _stepState = !_stepState;
+        digitalWrite(_stepPin, _stepState);
     }
 }
 

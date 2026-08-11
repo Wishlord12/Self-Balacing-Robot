@@ -10,24 +10,24 @@ private:
     bool _inverted;
     
     unsigned long _lastToggleTime; // Almacena el último microsegundo de cambio
-    unsigned long _halfPeriod;     // Tiempo en microsegundos que el pin debe estar en HIGH o LOW
+    unsigned long _halfPeriod;     // Semi-periodo en microsegundos
     bool _stepState;               // Estado actual del pin STEP (HIGH/LOW)
-    float _currentSpeedHz;         // Velocidad actual en Pasos por Segundo
+    float _currentSpeedHz;         // Frecuencia actual en Hz (Pasos/segundo)
 
 public:
-    // Constructor de la clase
+    // Constructor
     RobotStepper(uint8_t stepPin, uint8_t dirPin, bool inverted = false);
     
-    // Inicializa los pines físicos
+    // Inicializa los pines GPIO
     void begin();
     
-    // Configura la velocidad en Pasos por Segundo (Hz). Puede ser positiva o negativa.
+    // Configura la velocidad en Hz (positiva o negativa)
     void setSpeedHz(float speedHz);
     
-    // Ejecuta el toggle del pin STEP de forma no bloqueante. Debe llamarse en cada vuelta del loop.
+    // Genera la conmutación de pulsos (Ejecutada en Core 0)
     void update();
     
-    // Detiene el motor inmediatamente
+    // Detiene el motor de inmediato
     void stop();
 };
 
