@@ -2,62 +2,89 @@
  * PROYECTO: Control Péndulo Invertido - Optimización de Ciclo de Reloj
  * MICROCONTROLADOR: ESP32-S3N16R8
  * LIBRERÍA PERSONALIZADA: RobotStepper (Liberada del cuello de botella)
- * MODIFICACIÓN: PID Estándar Completo con Auto-Guardado y Menú en Vivo
+ * MODIFICACIÓN: PID Estándar Completo con SCADA Haiwell Modbus TCP/IP
  * ========================================================================== */
 
-/*============================================================================
+#include <Arduino.h>
+#include <Wire.h>
+#include <MPU6050_light.h>
+#include <Adafruit_NeoPixel.h>
+#include <PID_v1.h>
+#include <Preferences.h>
+#include "RobotStepper.h"
 
- * DESCRIPCIÓN GENERAL:
- * Este código implementa un sistema de control para un robot de péndulo invertido
- * utilizando un ESP32-S3. Se emplea un sensor MPU6050 para medir el ángulo y la
- * velocidad angular, y se utiliza un algoritmo PID para mantener el equilibrio.
- * 
- * CARACTERÍSTICAS PRINCIPALES:
- * - Control PID con ajuste en tiempo real a través del monitor serie.
- * - Guardado automático de los parámetros PID en la memoria flash del ESP32.
- * - Función de recalibración del MPU6050 sin necesidad de reiniciar el sistema.
- * - Sistema de seguridad que detiene los motores si el ángulo excede los 45 grados.
- * - Indicadores LED para mostrar el estado del sistema (equilibrio, alerta, etc.).
- *
- * NOTAS:
- * - Asegúrese de no mover el robot durante la calibración del MPU6050.
- * - Los motores pueden ser habilitados o deshabilitados mediante comandos en el monitor serie.
- *
- *============================================================================*/
+// Librerías para comunicación Modbus TCP/IP y WiFi
+#include <WiFi.h>
+#include <ModbusIP_ESP8266.h>
 
- // Librerías necesarias para el funcionamiento del sistema
-#include <Arduino.h> // Librería principal de Arduino para ESP32
-#include <Wire.h> // Librería para comunicación I2C
-#include <MPU6050_light.h> // Librería para el sensor MPU6050
-#include <Adafruit_NeoPixel.h> // Librería para control de LEDs NeoPixel
-#include <PID_v1.h> // Librería para control PID
-#include <Preferences.h> // Librería para almacenamiento en memoria flash del ESP32
-#include "RobotStepper.h" // Librería personalizada para control de motores paso a paso
+// Configuración de red WiFi para el SCADA
+const char* ssid = "David-2.4G";
+const char* password = "Wishlord12*";
 
 // Definición de pines y parámetros del sistema
 #define I2C_SDA_PIN 1
 #define I2C_SCL_PIN 2
-#define PIN_LED_RGB 48 
-#define NUM_PIXELS 1   
+#define PIN_LED_RGB 48  
+#define NUM_PIXELS 1    
 #define DIR_IZQ 6
 #define STEP_IZQ 5
 #define DIR_DER 7
 #define STEP_DER 15
 #define EN_PIN 17
 #define MS3_PIN 3
-#define MS2_PIN 10   
-#define MS1_PIN 11      
+#define MS2_PIN 10    
+#define MS1_PIN 11    
 
+// Instancias Modbus TCP
+ModbusIP mb;
+// Configuración para ip fija
+IPAddress local_IP(192, 168, 1, 67);
+IPAddress gateway(192, 168, 1, 1);
+IPAddress subnet(255, 255, 255, 0);
+IPAddress primaryDNS(8, 8, 8, 8);
 
-// Instancias de los motores paso a paso utilizando la librería RobotStepper
+// Direcciones de registros Modbus (Coincidiendo con el SCADA)
+#define REG_PORCENTAJE_BATERIAS 0  // 3X (Input Register) Read
+#define REG_ANGULO_INCLINACION  1  // 3X (Input Register) Read
+#define REG_VALOR_PID           2  // 3X (Input Register) Read
+#define REG_LECTURA_SET_POINT   3  // 3X (Input Register Float - 2 Registros) Read
+#define REG_RPM_MOTOR           5  // 3X (Input Register) Read
+
+#define REG_AVANZAR             20  // 0X (Coil) Read/Write
+#define REG_RETROCEDER          21  // 0X (Coil) Read/Write
+#define REG_LEFT                22  // 0X (Coil) Read/Write
+#define REG_RIGHT               23  // 0X (Coil) Read/Write
+#define cuca                    24
+#define Tokischa                25
+
+#define REG_CONFI_SET_POINT     10 // 4X (Holding Register Float - 2 Registros) Read/Write
+#define REG_CONFI_INTENSIDAD    12 // 4X (Holding Register) Read/Write
+#define Bombon                       (12+1) // Kp
+#define Burbuja                      (12+2) // Ki
+#define Bellota                      (12+3) // Kd
+
+// Instancias de los motores paso a paso
 RobotStepper motorIzq(STEP_IZQ, DIR_IZQ, false);
 RobotStepper motorDer(STEP_DER, DIR_DER, false); 
 float MAX_SPEED = 26000.0; // Velocidad límite en Hz
 
-// Instancia del LED interno para indicar el estado del sistema
+// Pa la conexion cogia
+enum Starlink {
+    Wifi_INIT, Wifi_Conectanding, Wifi_Conectao, Wifi_Sex, Wifi_Creado, Sefuelaluz
+};
+Starlink estado = Wifi_INIT;
+unsigned long Malditoeltiempoqueseacaba = 0;
+bool modbusInicializado = false;
+
+// Variables para el modo disco / arcoíris
+bool ActivoMenudeo = false;
+unsigned long lastDiscoUpdate = 0;
+uint16_t currentHue = 0;
+
+// Instancia del LED interno
 Adafruit_NeoPixel led_interno(NUM_PIXELS, PIN_LED_RGB, NEO_GRB + NEO_KHZ800);
 
-// Instancia del sensor MPU6050 para medir ángulo y velocidad angular
+// Instancia del sensor MPU6050
 MPU6050 mpu(Wire);
 
 // Variables globales
@@ -65,41 +92,36 @@ bool motoresHabilitados = true;
 float smoothedAngleX = 0;
 float smoothedGyroX = 0;
 float alpha = 0.1; 
-double Setpoint, Input, OutputLibreria, OutputFinal = 0; // Variables para el control PID
+double Setpoint, Input, OutputLibreria, OutputFinal = 0;
 unsigned long lastUpdateTime = 0;
 const unsigned long updateInterval = 100; 
 unsigned long lastControlTime = 0;
-const unsigned long controlInterval = 5; // 5ms = 200Hz de muestreo estable
-double Kp = 40.0; // Coeficiente proporcional inicial
-double Ki = 2.0;  // Coeficiente integral inicial
-double Kd = 0.6;  // Coeficiente derivativo inicial
-float zonaMuerta = 0.; //Zona muerta para evitar oscilaciones menores a este ángulo
-const float RAMP_RATE = 0.01; // grados que cambia el offset por ciclo (5ms) -> empieza bajo y sube si querés más aceleración
+const unsigned long controlInterval = 5; // 5ms = 200Hz
+double Kp = 40.0;
+double Ki = 2.0;  
+double Kd = 0.6;  
+float zonaMuerta = 0.0; 
+const float RAMP_RATE = 0.01; 
 
-// Instancia del PID (el parámetro Kd ahora opera internamente en la librería)
 PID myPID(&Input, &OutputLibreria, &Setpoint, Kp, Ki, Kd, DIRECT);
-double kd_gyro = 16.50; //punto de partida = tu Kd actual, luego se resintoniza 
-// Instancia para el control de Preferences
+double kd_gyro = 16.50; 
 Preferences memoriaPID;
 
-// Función para inicializar el sistema y configurar los parámetros iniciales
-// Pines y variables del sensor IR
 const int pinSensorIR = 4;  
 volatile bool senalDetectada = false;
 volatile unsigned long ultimoPulsoTiempo = 0;
-const unsigned long tiempoEspera = 100; // Tolerancia de pérdida de señal
+const unsigned long tiempoEspera = 100;
 
-const float SETPOINT_BASE = 28.5; 
-float offsetMovimiento = 0.0;     // Modificador directo del ángulo
-const float MAX_OFFSET = 2.5;     // Grados de inclinación para avanzar
+float SETPOINT_BASE = 28.5; 
+float offsetMovimiento = 0.0;     
+const float MAX_OFFSET = 1.2;     
 
-// Variables para el movimiento por pulsos ("Caminar y Frenar")
 unsigned long tiempoFaseMovimiento = 0;
 bool enFaseDeAvance = true;
-const unsigned long TIEMPO_AVANCE = 1000; // ms que se inclina
-const unsigned long TIEMPO_FRENO = 400;  // ms que se endereza para recuperar
+const unsigned long TIEMPO_AVANCE = 1000; 
+const unsigned long TIEMPO_FRENO = 400;  
 
-// Configuracion del control remoto
+// Configuración RemoteXY
 #define REMOTEXY_MODE__ESP32CORE_BLE
 #include <BLEDevice.h>
 #include <BLEServer.h>
@@ -107,51 +129,61 @@ const unsigned long TIEMPO_FRENO = 400;  // ms que se endereza para recuperar
 #include <BLE2902.h>
 #include <RemoteXY.h>
 #define REMOTEXY_BLUETOOTH_NAME "Self Balancing Robot"
-#pragma pack(push, 1)
-uint8_t const PROGMEM RemoteXY_CONF_PROGMEM[] =   // 105 bytes V19 
-  { 255,4,0,51,0,98,0,19,0,0,0,115,101,120,0,24,2,106,200,200,
-  84,1,1,5,0,1,36,74,31,31,87,23,16,16,0,2,31,85,112,0,
-  1,35,117,32,32,86,48,17,17,0,2,31,68,111,119,110,0,67,1,10,
-  104,26,45,3,99,11,100,2,26,51,1,5,96,31,31,70,35,16,16,0,
-  2,31,76,101,102,116,0,1,68,97,31,31,105,35,16,16,0,2,31,82,
-  105,103,104,116,0 };
+
+#pragma pack(push, 1)   
+uint8_t const PROGMEM RemoteXY_CONF_PROGMEM[] =   // 110 bytes V19 
+  { 255,4,0,51,0,103,0,19,0,0,0,80,101,110,100,117,108,111,32,0,
+  24,2,106,200,200,84,1,1,5,0,1,36,74,31,31,87,23,16,16,0,
+  2,31,85,112,0,1,35,117,32,32,86,48,17,17,0,2,31,68,111,119,
+  110,0,67,1,10,104,26,45,3,99,11,100,2,26,51,1,5,96,31,31,
+  70,35,16,16,0,2,31,76,101,102,116,0,1,68,97,31,31,105,35,16,
+  16,0,2,31,82,105,103,104,116,0 };
   
-// Estructura Pelua para las variables de la interfaz
 struct {
-    // variables de entrada (botones)
-  uint8_t up; // =1 si el botón está presionado, si no =0
-  uint8_t down; 
-  uint8_t Left; 
-  uint8_t Right; 
+    // input variables
+  uint8_t up; // =1 if button pressed, else =0, from 0 to 1
+  uint8_t down; // =1 if button pressed, else =0, from 0 to 1
+  uint8_t Left; // =1 if button pressed, else =0, from 0 to 1
+  uint8_t Right; // =1 if button pressed, else =0, from 0 to 1
 
-    // variables de salida (texto)
-  char Estado_Envio[51]; // string UTF8 de hasta 50 caracteres
+    // output variables
+  char Estado_Envio[51]; // string UTF8 end zero
 
-    // otras variables
-  uint8_t connect_flag;  // =1 si está conectado por Bluetooth, si no =0
-} RemoteXY;
+    // other variable
+  uint8_t connect_flag;  // =1 if wire connected, else =0
+} RemoteXY;    
 #pragma pack(pop)
 
-// Función para apagar/encender los motores de forma segura
+// ======================================================================
+// TAREA PARA LOS MOTORES (NÚCLEO 0)
+// ======================================================================
+TaskHandle_t TareaMotores;
+
+void bucleMotores(void * parameter) {
+    for(;;) {
+        motorIzq.update();
+        motorDer.update();
+        yield(); 
+    }
+}
+// ======================================================================
+
 void alternarMotores() {
-    motoresHabilitados = !motoresHabilitados; // Invierte el estado actual
-    
+    motoresHabilitados = !motoresHabilitados; 
     Serial.println("\n=================================================");
     if (motoresHabilitados) {
         Serial.println(">>> MOTORES ENCENDIDOS (Sistema Activo) <<<");
-        // No forzamos el LOW aquí porque el loop() lo hará si el ángulo es correcto
     } else {
         Serial.println(">>> MOTORES APAGADOS (Sistema Pausado) <<<");
-        // Detenemos físicamente todo
         OutputFinal = 0;
         motorIzq.stop();
         motorDer.stop();
-        digitalWrite(EN_PIN, HIGH); // Quita el torque (rueda libre)
-        myPID.SetMode(MANUAL);      // Pausa el PID para que no acumule errores
+        digitalWrite(EN_PIN, HIGH); 
+        myPID.SetMode(MANUAL);     
     }
     Serial.println("=================================================\n");
 }
-// Función para guardar los valores en la memoria flash cuando tú lo decidas
+
 void guardarNuevosValores(double nuevoKp, double nuevoKi, double nuevoKd) {
     memoriaPID.begin("RobotMem", false); 
     memoriaPID.putDouble("Kp", nuevoKp);
@@ -159,52 +191,140 @@ void guardarNuevosValores(double nuevoKp, double nuevoKi, double nuevoKd) {
     memoriaPID.putDouble("Kd", nuevoKd);
     memoriaPID.end();
     
-    Kp = nuevoKp;
-    Ki = nuevoKi;
-    Kd = nuevoKd;
-    
-    myPID.SetTunings(Kp, Ki, Kd); // Sincroniza la librería
+    Kp = nuevoKp; Ki = nuevoKi; Kd = nuevoKd;
+    myPID.SetTunings(Kp, Ki, Kd); 
     
     Serial.println("\n=================================================");
     Serial.println(">>> ¡Valores guardados permanentemente en Flash! <<<");
     Serial.println("=================================================");
 }
-// Función para reiniciar y recalibrar el MPU6050 en caliente
+
 void recalibrarMPU() {
     Serial.println("\n=================================================");
     Serial.println(">>> RECALIBRANDO MPU6050... ¡NO MOVER EL ROBOT! <<<");
-    
-    // 1. Apagar motores para evitar vibraciones
     motorIzq.stop();
     motorDer.stop();
     digitalWrite(EN_PIN, HIGH); 
-    
-    // 2. Pausar el PID
     myPID.SetMode(MANUAL);
-    
-    // 3. Pequeña pausa para estabilizar físicamente el robot
     delay(1000); 
-    
-    // 4. Recalcular offsets (Toma unos segundos)
     mpu.calcOffsets(true, true); 
-    
-    // 5. Reiniciar las variables del filtro y del control
     smoothedAngleX = 0;
     smoothedGyroX = 0;
     Input = 0;
     OutputFinal = 0;
-    
     Serial.println(">>> ¡Calibración exitosa! Retomando control... <<<");
     Serial.println("=================================================\n");
 }
 
-//Funcion de interrupción para el sensor IR
 void IRAM_ATTR funcionInterrupcion() {
   senalDetectada = true;
   ultimoPulsoTiempo = millis(); 
 }
 
+void inicializarModbus() {
+    if (!modbusInicializado) {
+        mb.server();
+        mb.addHreg(REG_PORCENTAJE_BATERIAS, 100);
+        mb.addHreg(REG_ANGULO_INCLINACION, 0);
+        mb.addHreg(REG_VALOR_PID, 0);
+        mb.addHreg(REG_LECTURA_SET_POINT, 0);
+        mb.addHreg(REG_RPM_MOTOR, 0);
+        mb.addCoil(REG_AVANZAR, false);
+        mb.addCoil(REG_RETROCEDER, false);
+        mb.addCoil(REG_LEFT, false);
+        mb.addCoil(REG_RIGHT, false);
+        mb.addCoil(cuca, false); 
+        mb.addCoil(Tokischa, false);
+        mb.addHreg(REG_CONFI_SET_POINT, 285);
+        mb.addHreg(REG_CONFI_INTENSIDAD, 255);
+        
+        // --- Inicializar con los valores de la Flash ---
+        mb.addHreg(Bombon, (uint16_t)Kp);          // Kp entero puro
+        mb.addHreg(Burbuja, (uint16_t)(Ki * 10));  // Ki con decimal
+        mb.addHreg(Bellota, (uint16_t)(Kd * 10));  // Kd con decimal
+        // ----------------------------------------------
+        
+        modbusInicializado = true;
+        Serial.println("=> Servidor Modbus inicializado correctamente.");
+    }
+}
+
+void Porn() {
+    switch (estado) {
+        // ---------------- ESTADO 1: INICIAR MODO ESTACIÓN (CASA) ----------------
+        case Wifi_INIT:
+            WiFi.disconnect();
+            WiFi.mode(WIFI_STA);
+            WiFi.config(local_IP, gateway, subnet, primaryDNS);
+            WiFi.begin(ssid, password);
+            Serial.println("\n[WiFi] Intentando conectar a red de casa...");
+            estado = Wifi_Conectanding;
+            Malditoeltiempoqueseacaba = millis();
+            break;
+            
+        // ---------------- ESTADO 2: ESPERANDO CONEXIÓN ----------------
+        case Wifi_Conectanding:
+            if (WiFi.status() == WL_CONNECTED) {
+                estado   = Wifi_Conectao;
+                Serial.println("\n[WiFi] ¡Conectado a la red local!");
+                Serial.print("[WiFi] IP del ESP32 (STA): ");
+                Serial.println(WiFi.localIP());
+                
+                inicializarModbus();
+            } 
+            // Timeout de 15 segundos pa rendirse
+            else if (millis() - Malditoeltiempoqueseacaba > 15000) {
+                Serial.println("\n[WiFi] Fallo al conectar. Cambiando a modo propio (Access Point)...");
+                estado = Wifi_Sex;
+            }
+            break;
+            
+        // ---------------- ESTADO 3: CONECTADO A CASA (OPERATIVO) ----------------
+        case Wifi_Conectao:
+            if (WiFi.status() != WL_CONNECTED) {
+                Serial.println("\n[WiFi] ¡Conexión perdida! Reintentando...");
+                estado = Wifi_INIT; // Volver a empezar el ciclo
+            } else {
+                mb.task(); // Atender peticiones Modbus TCP del SCADA
+            }
+            break;
+
+        // ---------------- ESTADO 4: INICIAR MODO ACCESS POINT (Mio Propio) ----------------
+        case Wifi_Sex: {
+            WiFi.disconnect();
+            WiFi.mode(WIFI_AP);
+            
+            // Asignamos la IP estática configurada previamente al AP
+            WiFi.softAPConfig(local_IP, gateway, subnet); 
+            
+            // Red propia
+            const char* ap_ssid = "Robot_Pornografico";
+            const char* ap_password = "Culito6969";
+            WiFi.softAP(ap_ssid, ap_password);
+            
+            Serial.println("\n[WiFi] ¡Modo Access Point activado!");
+            Serial.print("[WiFi] Conéctate a la red: ");
+            Serial.println(ap_ssid);
+            Serial.print("[WiFi] IP del ESP32 (AP): ");
+            Serial.println(WiFi.softAPIP());
+            
+            inicializarModbus();
+            estado = Wifi_Creado;
+            break;
+        }
+
+        // ---------------- ESTADO 5: MODO ACCESS POINT ACTIVO (OPERATIVO) ----------------
+        case Wifi_Creado:
+            mb.task(); // Atender peticiones Modbus TCP
+            break;
+            
+        case Sefuelaluz:
+            break;
+    }
+}
+
 void setup() {
+    disableCore0WDT();
     setCpuFrequencyMhz(240); 
     Serial.begin(460800); 
     pinMode(EN_PIN, OUTPUT);
@@ -212,38 +332,27 @@ void setup() {
     pinMode(MS1_PIN, OUTPUT);
     pinMode(MS2_PIN, OUTPUT);
     pinMode(MS3_PIN, OUTPUT);
-    pinMode(pinSensorIR, INPUT_PULLUP); // Configura el pin del sensor IR 
-    attachInterrupt(digitalPinToInterrupt(pinSensorIR), funcionInterrupcion, FALLING); // Configura la interrupción para el sensor IR
+    pinMode(pinSensorIR, INPUT_PULLUP); 
+    attachInterrupt(digitalPinToInterrupt(pinSensorIR), funcionInterrupcion, FALLING); 
     RemoteXY_Init();
 
-    // Configuración física fija a 1/4 de paso
     digitalWrite(MS1_PIN, LOW); 
     digitalWrite(MS2_PIN, LOW); 
     digitalWrite(MS3_PIN, HIGH); 
 
     motorIzq.begin();
     motorDer.begin();
-
     led_interno.begin();
     led_interno.clear();
     led_interno.show();
-
-    Serial.println("\n=====================================");
-    Serial.println("   ROBOT OPTIMIZADO - PID ESTÁNDAR   ");
-    Serial.println("=====================================");
-
-    // Leer los coeficientes PID desde la memoria del ESP32-S3
+    
+    // Cargar parámetros guardados
     memoriaPID.begin("RobotMem", false);
     Kp = memoriaPID.getDouble("Kp", 40.0);
     Ki = memoriaPID.getDouble("Ki", 2.0);
     Kd = memoriaPID.getDouble("Kd", 0.6);
     memoriaPID.end();
 
-    Serial.print("Valores cargados -> Kp: "); Serial.print(Kp);
-    Serial.print(" | Ki: "); Serial.print(Ki);
-    Serial.print(" | Kd: "); Serial.println(Kd);
-
-    // Inicializar I2C y forzarlo a modo RÁPIDO (400 kHz)
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN);
     Wire.setClock(400000); 
 
@@ -257,28 +366,86 @@ void setup() {
     delay(5000);
     mpu.calcOffsets(true, true); 
     mpu.update();
-    Setpoint = SETPOINT_BASE + offsetMovimiento; //Hay que buscar un 28.2 de offset para que el robot quede en equilibrio
-    myPID.SetTunings(Kp, Ki, Kd); // Asegura aplicar las constantes leídas
+    
+    Setpoint = SETPOINT_BASE + offsetMovimiento; 
+    
+    myPID.SetTunings(Kp, Ki, Kd); 
     myPID.SetMode(AUTOMATIC);
     myPID.SetSampleTime(controlInterval); 
     myPID.SetOutputLimits(-MAX_SPEED, MAX_SPEED); 
+    
+    // ======================================================================
+    // INICIAR TAREA DE LOS MOTORES EN EL NÚCLEO 0
+    // ======================================================================
+    xTaskCreatePinnedToCore(
+        bucleMotores,      // Función que contiene el bucle
+        "TareaMotores",    // Nombre de la tarea
+        10000,             // Tamaño de la pila (RAM asignada)
+        NULL,              // Parámetros
+        1,                 // Prioridad (1 es alta)
+        &TareaMotores,     // Manejador de la tarea
+        0                  // ¡Asignado al Core 0!
+    );
 }
 
 void loop() {
-    // ======================================================================
-    // INTERRUPCIÓN VIRTUAL: GESTIÓN DE PASOS DE ALTA VELOCIDAD
-    // ======================================================================
-    motorIzq.update();
-    motorDer.update();
+    Porn(); // Manejo de estados WiFi y Modbus TCP
+    
+    // RemoteXY se mueve al loop general para no bloquear el PID
+    RemoteXY_Handler(); 
 
     unsigned long currentMillis = millis();
 
-// ======================================================================
+    // ======================================================================
     // LAZO DE CONTROL CONTROLADO (Cada 5 milisegundos)
     // ======================================================================
     if (currentMillis - lastControlTime >= controlInterval) {
         lastControlTime = currentMillis;
-        RemoteXY_Handler();
+
+        // Actualizar variables recibidas desde el SCADA
+        bool scadaAvanzar = false;
+        bool scadaRetroceder = false;
+        bool scadaLeft = false;
+        bool scadaRight = false;
+        
+        // Evitamos leer de Modbus si no ha sido inicializado para prevenir excepciones
+        if (modbusInicializado) {
+            scadaAvanzar = mb.Coil(REG_AVANZAR);
+            scadaRetroceder = mb.Coil(REG_RETROCEDER);
+            scadaLeft = mb.Coil(REG_LEFT);
+            scadaRight = mb.Coil(REG_RIGHT);
+            ActivoMenudeo = mb.Coil(Tokischa);
+            
+            float nuevoSetPoint = mb.Hreg(REG_CONFI_SET_POINT) / 10.0;
+            if (nuevoSetPoint != SETPOINT_BASE && nuevoSetPoint > 0) { // Protección para evitar setpoints en 0 si falla lectura
+                SETPOINT_BASE = nuevoSetPoint;
+            }
+            
+            // --- NUEVA LÓGICA DE SINTONIZACIÓN PID DESDE SCADA ---
+            // Leemos los registros (Kp es entero, Ki y Kd recuperan su decimal dividiendo entre 10)
+            double scadaKp = mb.Hreg(Bombon);
+            double scadaKi = mb.Hreg(Burbuja) / 10.0;
+            double scadaKd = mb.Hreg(Bellota) / 10.0;
+            
+            // Solo actualizamos si el SCADA mandó valores válidos (>0) y si cambiaron
+            if ((scadaKp > 0 || scadaKi > 0 || scadaKd > 0) && 
+                (scadaKp != Kp || scadaKi != Ki || scadaKd != Kd)) {
+                
+                Kp = scadaKp;
+                Ki = scadaKi;
+                Kd = scadaKd;
+                myPID.SetTunings(Kp, Ki, Kd);
+                Serial.println(">>> PID Actualizado desde SCADA <<<");
+            }
+
+            // Verificamos si el coil 'cuca' se activó para guardar en Flash
+            if (mb.Coil(cuca)) {
+                guardarNuevosValores(Kp, Ki, Kd);
+                mb.Coil(cuca, false); // Bajamos el coil inmediatamente después de guardar
+                Serial.println(">>> Coil cuca bajado, valores guardados! <<<");
+            }
+            // -----------------------------------------------------
+        }
 
         mpu.update();
         float rawAngle = mpu.getAngleX();
@@ -289,59 +456,48 @@ void loop() {
 
         float valorAbsolutoAngulo = abs(smoothedAngleX);
 
-        // =========================================================
-        // ---> 2. LÓGICA DE MOVIMIENTO INFRARROJO / REMOTEXY <---
-        // =========================================================
-          float objetivoOffset = 0.0; 
+        // LÓGICA DE MOVIMIENTO (RemoteXY / SCADA / IR)
+        float objetivoOffset = 0.0; 
 
-        // Variables estáticas para que guarden su valor en cada vuelta del loop
         static unsigned long timerPulso = millis();
         static bool enFaseEmpuje = true;
         
-        // --- PARÁMETROS DE SINTONIZACIÓN DEL PASO ---
-        const unsigned long TIEMPO_EMPUJE = TIEMPO_AVANCE;       // ms que se inclina para acelerar
-        const unsigned long TIEMPO_RECUPERACION = TIEMPO_FRENO; // ms que se endereza para que las ruedas lo atrapen
+        const unsigned long TIEMPO_EMPUJE = TIEMPO_AVANCE;       
+        const unsigned long TIEMPO_RECUPERACION = TIEMPO_FRENO; 
 
-        // ¿Hay alguna orden de moverse activa?
-        bool ordenDeMovimiento = (RemoteXY.up == 1) || (RemoteXY.down == 1) || senalDetectada;
+        // Movimiento por SCADA o RemoteXY o IR
+        bool ordenAvanzar = (RemoteXY.up == 1) || scadaAvanzar || senalDetectada;
+        bool ordenRetroceder = (RemoteXY.down == 1) || scadaRetroceder;
+        bool ordenDeMovimiento = ordenAvanzar || ordenRetroceder;
 
         if (ordenDeMovimiento) {
             if (enFaseEmpuje) {
-                // FASE 1: Se inclina en la dirección deseada
-                if (RemoteXY.up == 1 || senalDetectada) objetivoOffset = MAX_OFFSET+0.4;
-                if (RemoteXY.down == 1) objetivoOffset = -MAX_OFFSET-0.8;
+                if (ordenAvanzar) objetivoOffset = MAX_OFFSET + 0.2;
+                if (ordenRetroceder) objetivoOffset = -MAX_OFFSET + 0.2;
 
-                // Si ya pasó el tiempo de empuje, cambiamos a recuperación
                 if (millis() - timerPulso >= TIEMPO_EMPUJE) {
                     enFaseEmpuje = false;
                     timerPulso = millis();
                 }
             } else {
-                // FASE 2: Recuperación (El robot busca el centro 0.0 para frenar la caída)
                 objetivoOffset = 0.0; 
                 
-                // Si ya pasó el tiempo de recuperación, damos otro "paso"
                 if (millis() - timerPulso >= TIEMPO_RECUPERACION) {
                     enFaseEmpuje = true;
                     timerPulso = millis();
                 }
             }
         } else {
-            // Botón suelto: Reposo total inmediato
             objetivoOffset = 0.0;
-            enFaseEmpuje = true; // Reiniciamos para que el próximo toque empiece empujando
+            enFaseEmpuje = true; 
             timerPulso = millis();
         }
 
-        // Manejo del IR (si se pierde la señal la apagamos)
         if (senalDetectada && (millis() - ultimoPulsoTiempo > tiempoEspera)) {
             senalDetectada = false;
         }
 
-        // =========================================================
-        // ---> APLICACIÓN DE RAMPA SUAVE (Aceleración y Frenado fluidos) <---
-        // =========================================================
-        // Mantenemos la rampa para que los cambios de Fase 1 a Fase 2 no sean golpes bruscos
+        // Rampa de Aceleración Suave
         float velocidadRampa = 0.015; 
 
         if (offsetMovimiento < objetivoOffset) {
@@ -353,27 +509,20 @@ void loop() {
             if (offsetMovimiento < objetivoOffset) offsetMovimiento = objetivoOffset;
         }
 
-        // =========================================================
-        // ---> AQUÍ SE CALCULA EL SETPOINT Y EL ERROR <---
-        // =========================================================
+        // Cálculo de Set Point y Error
         Setpoint = SETPOINT_BASE + offsetMovimiento;
         float errorAbsoluto = abs(smoothedAngleX - Setpoint);
         snprintf(RemoteXY.Estado_Envio, sizeof(RemoteXY.Estado_Envio), "Setpoint: %.2f", Setpoint);
 
-        // =========================================================
-        // ---> MÁQUINA DE ESTADOS DE SEGURIDAD Y PID <---
-        // =========================================================
-        // ESTRUCTURA DE CONTROL CORREGIDA: If -> Else If -> Else
+        // Control de Seguridad y Algoritmo PID
         if (!motoresHabilitados) {
-            // 0. ESTADO DE PAUSA MANUAL (Ignora el péndulo)
             OutputFinal = 0;
             motorIzq.stop();
             motorDer.stop();
-            digitalWrite(EN_PIN, HIGH); // APAGAR MOTORES
+            digitalWrite(EN_PIN, HIGH); 
             if (myPID.GetMode() == AUTOMATIC) myPID.SetMode(MANUAL);
         }
         else if (valorAbsolutoAngulo > 65.0) {
-            // 1. ESTADO DE EMERGENCIA (Caída libre)
             OutputFinal = 0;
             motorIzq.stop();
             motorDer.stop();
@@ -381,40 +530,42 @@ void loop() {
             myPID.SetMode(MANUAL);      
         } 
         else if (valorAbsolutoAngulo <= zonaMuerta) {
-            // 2. ZONA MUERTA (Equilibrio perfecto)
             OutputFinal = 0;
             motorIzq.stop();
             motorDer.stop();
             digitalWrite(EN_PIN, HIGH);  
         } 
         else {
-            // 3. ESTADO DE BALANCEO ACTIVO
             if (myPID.GetMode() == MANUAL) myPID.SetMode(AUTOMATIC); 
             digitalWrite(EN_PIN, LOW);  
             
             Input = (double)smoothedAngleX;
+            static bool integralActiva = true;
+            if (errorAbsoluto > 5.0 && integralActiva) {
+                myPID.SetTunings(Kp, 0.0, Kd); // Apagamos Ki si el error es mayor a 5 grados
+                integralActiva = false;
+            } else if (errorAbsoluto <= 5.0 && !integralActiva) {
+                myPID.SetTunings(Kp, Ki, Kd);  // Restauramos Ki original si está cerca del equilibrio
+                integralActiva = true;
+            }
             myPID.Compute(); 
             
-            OutputFinal = OutputLibreria - kd_gyro * smoothedGyroX; // el signo se ajusta probando;
+            OutputFinal = OutputLibreria - kd_gyro * smoothedGyroX;
             OutputFinal = constrain(OutputFinal, -MAX_SPEED, MAX_SPEED);
             
-            // =========================================================
-            // ---> LÓGICA DE GIRO (DERECHA / IZQUIERDA) <---
-            // =========================================================
+            // Lógica de Giro (SCADA o RemoteXY)
             float objetivoGiro = 0.0;
-            const float MAX_GIRO_HZ = 1500.0; // Velocidad de giro en pasos por segundo (Ajustable)
+            const float MAX_GIRO_HZ = 1500.0; 
             
-            // Evaluamos los botones de dirección
-            if (RemoteXY.Left == 1) {
-                objetivoGiro = MAX_GIRO_HZ;  // Un valor positivo frena la rueda izquierda y acelera la derecha
+            if (RemoteXY.Left == 1 || scadaLeft == 1) {
+                objetivoGiro = MAX_GIRO_HZ;  
             } 
-            else if (RemoteXY.Right == 1) {
-                objetivoGiro = -MAX_GIRO_HZ; // Un valor negativo frena la rueda derecha y acelera la izquierda
+            else if (RemoteXY.Right == 1 || scadaRight == 1) {
+                objetivoGiro = -MAX_GIRO_HZ; 
             }
 
-            // Rampa suave para el giro (Vital para no desequilibrar el robot)
             static float giroActual = 0.0;
-            float velocidadRampaGiro = 35.0; // Cuántos Hz aumenta por cada ciclo de 5ms (Ajustable)
+            float velocidadRampaGiro = 35.0; 
 
             if (giroActual < objetivoGiro) {
                 giroActual += velocidadRampaGiro;
@@ -425,46 +576,84 @@ void loop() {
                 if (giroActual < objetivoGiro) giroActual = objetivoGiro;
             }
 
-            // =========================================================
-            // ---> MEZCLA FINAL: EQUILIBRIO + GIRO <---
-            // =========================================================
-            // Se le suma 'giroActual' de forma algebraica a ambos motores.
-            // Al estar montados al revés físicamente, esto genera rotación.
             motorIzq.setSpeedHz(-OutputFinal + giroActual);
             motorDer.setSpeedHz(OutputFinal + giroActual);
         }
     }
+
     // ======================================================================
-    // TELEMETRÍA (Cada 100 milisegundos)
+    // TELEMETRÍA Y ACTUALIZACIÓN SCADA (Cada 100 milisegundos)
     // ======================================================================
     if (currentMillis - lastUpdateTime >= updateInterval) {
         lastUpdateTime = currentMillis;
         
-        float errorAbsoluto = abs(smoothedAngleX - Setpoint);
-        if (errorAbsoluto > 15.0) {
-            led_interno.setPixelColor(0, led_interno.Color(200, 0, 0)); // Rojo
-        } else if (errorAbsoluto <= 2.0) {
-            led_interno.setPixelColor(0, led_interno.Color(0, 200, 0)); // Verde
+        // --- GESTIÓN DEL LED SEGÚN MODO ACTIVO ---
+        if (ActivoMenudeo) {
+            // MODO DISCO / ARCOÍRIS
+            if (currentMillis - lastDiscoUpdate > 30) {
+                lastDiscoUpdate = currentMillis;
+                currentHue += 1666; 
+                uint32_t color = led_interno.ColorHSV(currentHue, 255, 255);
+                led_interno.setPixelColor(0, color);
+            }
         } else {
-            led_interno.setPixelColor(0, led_interno.Color(255, 255, 0)); // Amarillo
+            // MODO ESTADO DEL PÉNDULO (Verde / Amarillo / Rojo)
+            float errorAbsoluto = abs(smoothedAngleX - Setpoint);
+            if (errorAbsoluto > 15.0) {
+                led_interno.setPixelColor(0, led_interno.Color(200, 0, 0)); 
+            } else if (errorAbsoluto <= 2.0) {
+                led_interno.setPixelColor(0, led_interno.Color(0, 200, 0)); 
+            } else {
+                led_interno.setPixelColor(0, led_interno.Color(255, 255, 0)); 
+            }
         }
+
+        // Aplicar brillo desde SCADA y refrescar el LED
+        if (modbusInicializado) {
+            uint16_t brilloScada = mb.Hreg(REG_CONFI_INTENSIDAD);
+            if (brilloScada <= 255) {
+                led_interno.setBrightness(brilloScada);
+            }
+            
+            // Cálculo de RPM a partir de los Hz del PID (Paso 1/4 -> 800 pasos/rev)
+            float frecuenciaPasos = abs(OutputFinal);
+            uint16_t rpmCalculadas = (uint16_t)((frecuenciaPasos / 800.0) * 60.0);
+
+            // Actualización de Registros Modbus para el SCADA
+            mb.Hreg(REG_PORCENTAJE_BATERIAS, 100); // Standby
+            mb.Hreg(REG_ANGULO_INCLINACION, (int16_t)(smoothedAngleX * 10)); // Ángulo para gráfica
+            mb.Hreg(REG_VALOR_PID, (uint16_t)abs(OutputFinal));
+            mb.Hreg(REG_RPM_MOTOR, rpmCalculadas);
+            mb.Hreg(REG_LECTURA_SET_POINT, (int)(Setpoint * 10));
+            
+            // Actualizamos los registros de Modbus con los valores actuales
+            mb.Hreg(Bombon, (uint16_t)Kp);             // Kp sin multiplicar
+            mb.Hreg(Burbuja, (uint16_t)(Ki * 10));     // Ki con decimal
+            mb.Hreg(Bellota, (uint16_t)(Kd * 10));     // Kd con decimal
+        }
+
         led_interno.show();
         
-        // Impresión detallada para sintonización visual
+        // Cálculo de RPM para el Serial Print
+        float frecuenciaPasos = abs(OutputFinal);
+        uint16_t rpmCalculadas = (uint16_t)((frecuenciaPasos / 800.0) * 60.0);
+
         Serial.print("Angulo:"); Serial.print(smoothedAngleX);
-        Serial.print(",Kp:"); Serial.print(Kp);
+        Serial.print(",Hz_PID:"); Serial.print(OutputFinal);
+        Serial.print(",RPM:"); Serial.print(rpmCalculadas);
+        Serial.print(",Setpoint:"); Serial.print(Setpoint);
+        Serial.print("Kp:"); Serial.print(Kp);
         Serial.print(",Ki:"); Serial.print(Ki);
         Serial.print(",Kd:"); Serial.print(Kd);
-        Serial.print(",Hz_PID:"); Serial.print(OutputFinal);
-        Serial.print(",Setpoint:"); Serial.println(Setpoint);
+        Serial.print("outputFinal:"); Serial.println(OutputFinal);
     }
 
     // ======================================================================
     // MENÚ DE SINTONIZACIÓN EN VIVO (Vía Monitor Serie)
     // ======================================================================
     if (Serial.available() > 0) {
-        char comando = Serial.read();       // Lee la acción (P, I, D, o S)
-        double valor = Serial.parseFloat(); // Lee el valor flotante asociado
+        char comando = Serial.read();        
+        double valor = Serial.parseFloat(); 
         
         if (comando == 'P' || comando == 'p') {
             Kp = valor;
@@ -482,16 +671,14 @@ void loop() {
             Serial.print(">>> Kd modificado a: "); Serial.println(Kd);
         }
         else if (comando == 'S' || comando == 's') {
-            guardarNuevosValores(Kp, Ki, Kd); // Guarda la configuración en la flash
+            guardarNuevosValores(Kp, Ki, Kd); 
         }
         else if (comando == 'R' || comando == 'r') {
             recalibrarMPU(); 
         }
-        // NUEVO COMANDO PARA APAGAR/ENCENDER MOTORES
         else if (comando == 'M' || comando == 'm') {
             alternarMotores(); 
         }
-        // Vaciar cualquier residuo del buffer serial (ej. saltos de línea)
         while(Serial.available() > 0) { Serial.read(); }
     }
 }
