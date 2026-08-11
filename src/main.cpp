@@ -456,7 +456,6 @@ void loop() {
         Serial.print(",Ki:"); Serial.print(Ki);
         Serial.print(",Kd:"); Serial.print(Kd);
         Serial.print(",Hz_PID:"); Serial.print(OutputFinal);
-        Serial.print(",RPM:"); Serial.print(rpmCalculadas);
         Serial.print(",Setpoint:"); Serial.println(Setpoint);
     }
 
